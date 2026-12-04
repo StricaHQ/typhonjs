@@ -52,6 +52,8 @@ export class NativeScriptFactory {
             return { invalidBefore: script.slot };
           case "before":
             return { invalidAfter: script.slot };
+          case "guard":
+            return { guard: script.credential };
           default:
             throw new Error(`Unknown script type: ${(script as { type: unknown }).type}`);
         }

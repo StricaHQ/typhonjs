@@ -25,7 +25,17 @@ export enum PlutusScriptType {
   PlutusScriptV1 = "PlutusScriptV1",
   PlutusScriptV2 = "PlutusScriptV2",
   PlutusScriptV3 = "PlutusScriptV3",
+  /** Dijkstra era only. */
+  PlutusScriptV4 = "PlutusScriptV4",
 }
+
+/**
+ * The ledger era a transaction is built for. `conway` (the default) writes the 4-element
+ * transaction `[body, witnesses, true, auxiliary data]`; `dijkstra` writes and sizes the
+ * 3-element `[body, witnesses, auxiliary data]` and enables guards, direct deposits, account
+ * balance intervals, sub-transactions and Plutus V4.
+ */
+export type Era = "conway" | "dijkstra";
 
 export enum VoteType {
   NO = 0,
@@ -92,13 +102,23 @@ export type NativeScriptInvalidAfter = {
   invalidAfter: number;
 };
 
+/**
+ * Dijkstra only: holds when the credential, a key hash or a script hash in hex, is among the
+ * guards (body key 14) of the transaction that runs the script. In a sub-transaction that is the
+ * sub-transaction's own guards.
+ */
+export type NativeScriptGuard = {
+  guard: { keyHash: string } | { scriptHash: string };
+};
+
 export type NativeScript =
   | NativeScriptPubKeyHash
   | NativeScriptNOfK
   | NativeScriptInvalidBefore
   | NativeScriptInvalidAfter
   | NativeScriptAll
-  | NativeScriptAny;
+  | NativeScriptAny
+  | NativeScriptGuard;
 
 export type CLINativeScriptPubKeyHash = {
   type: "sig";
@@ -131,13 +151,19 @@ export type CLINativeScriptAfter = {
   slot: number;
 };
 
+export type CLINativeScriptGuard = {
+  type: "guard";
+  credential: { keyHash: string } | { scriptHash: string };
+};
+
 export type CLINativeScript =
   | CLINativeScriptPubKeyHash
   | CLINativeScriptAtLeast
   | CLINativeScriptBefore
   | CLINativeScriptAfter
   | CLINativeScriptAll
-  | CLINativeScriptAny;
+  | CLINativeScriptAny
+  | CLINativeScriptGuard;
 
 /**
  * A Plutus script. `cborHex` is either the `cborHex` of a cardano-cli text envelope (the
@@ -164,7 +190,15 @@ export type CommitteeHotCredential = Credential;
 export type CommitteeColdCredential = Credential;
 
 export enum CertificateType {
+  /**
+   * @deprecated Use `STAKE_KEY_REGISTRATION`, which states its deposit. The Dijkstra era
+   * (protocol version 12) removes certificate type 0, so a transaction holding it is rejected.
+   */
   STAKE_REGISTRATION = 0,
+  /**
+   * @deprecated Use `STAKE_KEY_DE_REGISTRATION`, which states its refund. The Dijkstra era
+   * (protocol version 12) removes certificate type 1, so a transaction holding it is rejected.
+   */
   STAKE_DE_REGISTRATION = 1,
   STAKE_DELEGATION = 2,
   STAKE_KEY_REGISTRATION = 7,
@@ -189,6 +223,7 @@ export enum WitnessType {
   REDEEMER = 5,
   PLUTUS_SCRIPT_V2 = 6,
   PLUTUS_SCRIPT_V3 = 7,
+  PLUTUS_SCRIPT_V4 = 8,
 }
 
 export enum NetworkId {
@@ -277,6 +312,9 @@ export type Anchor = {
   hash: Uint8Array;
 };
 
+/**
+ * @deprecated Use a `StakeKeyRegistrationCertificate`: the Dijkstra era removes this one.
+ */
 export type StakeRegistrationCertificate = {
   type: CertificateType.STAKE_REGISTRATION;
   cert: {
@@ -284,6 +322,9 @@ export type StakeRegistrationCertificate = {
   };
 };
 
+/**
+ * @deprecated Use a `StakeKeyDeRegistrationCertificate`: the Dijkstra era removes this one.
+ */
 export type StakeDeRegistrationCertificate = {
   type: CertificateType.STAKE_DE_REGISTRATION;
   cert: {
@@ -511,6 +552,8 @@ export enum RedeemerTag {
   REWARD = 3,
   VOTING = 4,
   PROPOSING = 5,
+  /** A Plutus guard (Dijkstra): the index is the guard's position in body key 14. */
+  GUARD = 6,
 }
 
 /**
@@ -526,6 +569,7 @@ export type LanguageView = {
   PlutusScriptV1?: Array<number>;
   PlutusScriptV2?: Array<number>;
   PlutusScriptV3?: Array<number>;
+  PlutusScriptV4?: Array<number>;
 };
 
 /**
@@ -539,6 +583,14 @@ export type LanguageView = {
  *   script
  *
  * When `maxTxSize` is given, `prepareTransaction` throws for a transaction bigger than it.
+ *
+ * `refScriptCostStride` (bytes, default 25600) and `refScriptCostMultiplier` (default 1.2) set
+ * how the reference script price per byte grows: by the multiplier every stride. Conway fixes
+ * them at the defaults; from protocol version 12 they are parameters.
+ *
+ * `refInputsCostPerMultiAssetByte` and `refInputsCostPerDatumByte` (parameters 55 and 56) are
+ * accepted so the node's parameters can be passed as they are, but don't change the fee: the
+ * ledger has no fee term for them yet.
  */
 export type ProtocolParams = {
   minFeeA: bigint;
@@ -548,6 +600,10 @@ export type ProtocolParams = {
   maxValueSize: number;
   maxTxSize?: number;
   minFeeRefScriptCostPerByte?: Rational;
+  refScriptCostStride?: number;
+  refScriptCostMultiplier?: Rational;
+  refInputsCostPerMultiAssetByte?: bigint;
+  refInputsCostPerDatumByte?: bigint;
   collateralPercent?: number;
   priceMem?: Rational;
   priceSteps?: Rational;
@@ -558,6 +614,7 @@ export type CostMdls = {
   plutusV1?: Array<number>;
   plutusV2?: Array<number>;
   plutusV3?: Array<number>;
+  plutusV4?: Array<number>;
 };
 
 export type ProtocolParamUpdate = {
@@ -617,6 +674,35 @@ export type ProtocolParamUpdate = {
   dRepDeposit?: bigint;
   dRepInactivity?: number;
   refScriptCostByte?: Rational;
+  // keys 34 to 56, Dijkstra era only, named as the ledger names them
+  maxRefScriptSizePerBlock?: number;
+  maxRefScriptSizePerTx?: number;
+  refScriptCostStride?: number;
+  refScriptCostMultiplier?: Rational;
+  /** `null` writes nil, which removes the limit. */
+  maxPledgeLeverage?: Rational | null;
+  minPoolMargin?: Rational;
+  leiosAnnouncementPeriodLength?: number;
+  leiosVotePeriodLength?: number;
+  leiosDiffusionPeriodLength?: number;
+  leiosCommitteeSize?: number;
+  leiosQuorumStakeThreshold?: Rational;
+  maxEndorserBlockReferencesSize?: number;
+  maxEndorserBlockTxsSize?: number;
+  maxEndorserBlockExecutionUnits?: {
+    mem: number;
+    steps: number;
+  };
+  maxRefScriptSizePerEndorserBlock?: number;
+  perasMinCandidateBlockAge?: number;
+  perasHealingFactor?: Rational;
+  perasCertBoost?: number;
+  perasTargetCommitteeSize?: number;
+  /** `null` writes nil. */
+  perasBootstrapRound?: number | null;
+  perasQuorumThresholdSafetyMargin?: Rational;
+  refInputsCostPerMultiAssetByte?: bigint;
+  refInputsCostPerDatumByte?: bigint;
 };
 
 export type ParameterChangeAction = {
@@ -720,5 +806,29 @@ export type ProposalProcedure = {
   govAction: GovAction;
   anchor: Anchor;
   plutusScript?: PlutusScript;
+  redeemer?: Redeemer;
+};
+
+/**
+ * A stake account balance a Dijkstra body asserts (keys 26 and 27): an exact value, or an
+ * inclusive lower and an exclusive upper bound, at least one of them given.
+ */
+export type AccountBalanceInterval =
+  | { exactValue: bigint }
+  | { lowerBound: bigint; upperBound?: bigint }
+  | { lowerBound?: bigint; upperBound: bigint };
+
+/**
+ * The UTxOs a sub-transaction spends and reads, which its bytes don't hold: their values
+ * balance the batch, and the reference scripts they hold price its fee.
+ */
+export type SubTransactionUtxos = {
+  inputs: Array<Input>;
+  referenceInputs?: Array<ReferenceInput>;
+};
+
+/** A guard of body key 14 (Dijkstra), with the redeemer of a Plutus guard script. */
+export type Guard = {
+  credential: Credential;
   redeemer?: Redeemer;
 };

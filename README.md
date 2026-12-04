@@ -16,11 +16,16 @@ Pure JavaScript Cardano wallet library.
 - Parse and create every type of Cardano address
 - Build transactions with automatic UTxO selection, fee calculation and change
 - Mint and burn tokens
-- Lock funds at Plutus V1, V2 and V3 scripts and spend them
+- Lock funds at Plutus V1, V2 and V3 scripts and spend them, and Plutus V4 in the Dijkstra era
+- Build Dijkstra transactions: guards, direct deposits, account balance intervals and sub-transactions
 - Stake, withdraw rewards, delegate to a DRep, vote and submit governance proposals
 - Attach metadata
 
 It doesn't use any Node.js builtins, so it runs in Node.js and in the browser without polyfills.
+
+## v5: the Dijkstra era
+
+v5 adds the Dijkstra era (protocol version 12) next to Conway. A transaction is built for Conway unless you pass `era: "dijkstra"`, so code written for v4 builds a Conway transaction as before, with one change: redeemers are written as a map, the only form Dijkstra accepts and one Conway accepts too (see [Plutus scripts](#plutus-scripts)). A transaction that runs Plutus scripts therefore has a different script data hash and id than v4 gave it, and is one byte bigger per redeemer, which its fee covers. v5 is a major release because it adds members to the enums `PlutusScriptType` (`PlutusScriptV4`), `WitnessType` (`PLUTUS_SCRIPT_V4`) and `RedeemerTag` (`GUARD`): a `switch` that checks it covers every member no longer compiles until it handles them. See [Dijkstra](#dijkstra).
 
 ## v4 is a breaking change
 
@@ -131,6 +136,9 @@ const protocolParams = {
   maxTxSize: 16384,
   // for reference scripts
   minFeeRefScriptCostPerByte: 15,
+  // the price per byte grows by the multiplier every stride bytes; these are the defaults
+  refScriptCostStride: 25600,
+  refScriptCostMultiplier: 1.2,
   // for Plutus scripts
   collateralPercent: 150,
   priceMem: 0.0577,
@@ -200,7 +208,7 @@ const { hash, payload } = tx.buildTransaction();
 
 `payload` is the signed transaction as CBOR hex, ready to submit, and `hash` is its id.
 
-Keys that a native script or a required signer asks for are listed by `getRequiredNativeScriptWitnesses()` and `getRequiredSigners()`.
+Keys that a native script or a required signer (in Dijkstra, a key-hash guard) asks for are listed by `getRequiredNativeScriptWitnesses()` and `getRequiredSigners()`.
 
 ## Tokens
 
@@ -248,7 +256,7 @@ tx.addCertificate({
 tx.addWithdrawal({ rewardAccount: rewardAddress, amount: rewardBalance });
 ```
 
-`types.CertificateType` has the other stake, DRep and committee certificates.
+`types.CertificateType` has the other stake, DRep and committee certificates. `STAKE_REGISTRATION` and `STAKE_DE_REGISTRATION` (types 0 and 1) are deprecated, as the Dijkstra era removes them: use `STAKE_KEY_REGISTRATION` and `STAKE_KEY_DE_REGISTRATION`, which state the deposit.
 
 ## Governance
 
@@ -341,6 +349,8 @@ A redeemer works the same way on a mint, certificate, withdrawal, vote or propos
 tx.addReferenceInput({ txId: refTxId, index: 0, plutusScript });
 ```
 
+The witness set holds the redeemers as a map from `[tag, index]` to `[data, ex_units]`, and the script data hash covers that map. Conway accepts it, and from protocol version 12 it is the only form accepted.
+
 Execution units come from evaluating the transaction. `getRedeemers()` lists every redeemer with the tag and index an evaluator reports its units by. Set the units on each `redeemer`, then call `prepareTransaction` again so the fee covers them:
 
 ```js
@@ -350,6 +360,77 @@ for (const { tag, index, redeemer } of tx.getRedeemers()) {
 
 tx.prepareTransaction({ inputs: utxos, changeAddress: myAddress, collateralInputs });
 ```
+
+## Dijkstra
+
+Pass the era to build a Dijkstra transaction:
+
+```js
+const tx = new Transaction({ protocolParams, era: "dijkstra" });
+```
+
+It is written and sized as `[body, witnesses, auxiliary data]`, without the `is_valid` flag, so its fee is one byte's price lower than the same Conway transaction's. Certificate types 0 and 1 throw: use `STAKE_KEY_REGISTRATION` and `STAKE_KEY_DE_REGISTRATION`. The methods below throw on a Conway transaction, except `addGuard` with a key hash, which is a required signer there.
+
+**Plutus V4.** A script of type `PlutusScriptV4` goes in witness key 8 and hashes with prefix 4. Give its cost model as `languageView.PlutusScriptV4`; the script data hash writes it under language 3, in the same form as V2 and V3. A V4 reference script has tag 4.
+
+**Guards** replace required signers in body key 14. A guard is a key hash that must sign, or a script that must pass:
+
+```js
+tx.addGuard({ type: types.HashType.ADDRESS, hash: keyHash });
+tx.addGuard(
+  { type: types.HashType.SCRIPT, hash: v4ScriptHash, plutusScript: v4Script },
+  { plutusData: 0, exUnits: { mem: 2000, steps: 500000 } }
+);
+tx.addGuard({ type: types.HashType.SCRIPT, hash: policyId, nativeScript });
+```
+
+Key 14 keeps the order guards are added in, `addRequiredSigner` included. It holds plain key hashes while every guard is a key hash, and credentials once one is a script. A Plutus guard is a V4 script with a redeemer, whose tag 6 index is the guard's position in key 14, key hashes counted.
+
+A **native script** can require a guard too, `{ guard: { keyHash } }` or `{ guard: { scriptHash } }` (`{ "type": "guard", "credential": { … } }` in cardano-cli's JSON, which `NativeScriptFactory.fromCliJSON` reads). It holds when the credential is among the guards of the transaction that runs it, which for a sub-transaction is its own key 14, and asks for no signature itself. A native script with a guard in it throws on a Conway transaction, as a witness or as an output's reference script.
+
+**Direct deposits** pay lovelace into a registered stake account's balance. The transaction pays them like a donation, and `getAdditionalOutputAda` counts them:
+
+```js
+tx.addDirectDeposit(stakeAddress, 1000000n);
+```
+
+**Account balance intervals** make the transaction valid only while a stake account's balance is in range: key 26 when the body applies, key 27 at the start of the batch (top-level transactions only). An interval is an exact value, or an inclusive lower and an exclusive upper bound, one of them optional:
+
+```js
+tx.addAccountBalanceInterval(stakeAddress, { lowerBound: 1000000n, upperBound: 2000000n });
+tx.addStartingAccountBalanceInterval(stakeAddress, { exactValue: 0n });
+```
+
+An interval that no balance can be in throws: no bound, a lower bound not below the upper, an upper bound of 0, or a negative value.
+
+**Sub-transactions** are built and signed on their own, then carried by a top-level transaction. A `SubTransaction` spends at least one input, has no fee or collateral, doesn't balance on its own, and can require guards of the top-level transaction (key 24): a Plutus guard with the datum its script reads, a key hash or native script without one. Building the top-level transaction throws while a guard that it or a sub-transaction requires isn't one of its guards. A sub-transaction's vkey witnesses sign its own id:
+
+```js
+import { SubTransaction } from "@stricahq/typhonjs";
+
+const sub = new SubTransaction({ protocolParams });
+sub.addInput(subUtxo);
+sub.addOutput({ address: receiver, amount: 15000000n, tokens: [] });
+sub.addRequiredTopLevelGuard({ type: types.HashType.ADDRESS, hash: keyHash });
+sub.addWitness({
+  publicKey: privateKey.toPublicKey().toBytes(),
+  signature: privateKey.sign(sub.getTransactionHash()),
+});
+const { hash, payload } = sub.buildTransaction();
+
+const tx = new Transaction({ protocolParams, era: "dijkstra" });
+tx.addSubTransaction(payload, { inputs: [subUtxo] });
+tx.addGuard({ type: types.HashType.ADDRESS, hash: keyHash });
+tx.prepareTransaction({ inputs: utxos, changeAddress: myAddress });
+```
+
+`addSubTransaction` takes the signed bytes, from typhonjs or any other builder, and the UTxOs the sub-transaction spends and reads, which its bytes don't hold. The bytes go into body key 23 as written, so the sub-transaction keeps its id and signatures. The top-level transaction balances the whole batch, pays a fee sized over all of it, with the execution units of every sub-transaction priced together with its own and the reference scripts of the batch priced together, and puts up the collateral for every script in the batch. A sub-transaction runs no Plutus V1 to V3 script.
+
+A UTxO is spent once in the batch: adding an input a sub-transaction spends, or a sub-transaction that spends an input the top level or another sub-transaction spends, throws, and `prepareTransaction` leaves the sub-transactions' inputs out of coin selection. `spendsInput(input)` tells whether the transaction or one of its sub-transactions spends an input.
+
+**Plutus V1 to V3** see a top-level transaction in isolation. One that runs them can't have a script guard, a direct deposit, a key-26 account balance interval or a required top-level guard (a key-27 starting interval is allowed, as the ledger allows it), and its sub-transactions must add nothing to its balance; building it throws otherwise. It must also withdraw a stake account's full balance, which typhonjs can't check because it doesn't know the balance.
+
+**Protocol parameters.** `ProtocolParamUpdate` takes parameters 34 to 56 under the ledger's names (`maxRefScriptSizePerBlock` to `refInputsCostPerDatumByte`), which only a Dijkstra transaction can propose, and `costMdls.plutusV4`, which a Conway transaction can propose too. `ProtocolParams.refInputsCostPerMultiAssetByte` and `refInputsCostPerDatumByte` are optional and accepted, so the node's parameters can be passed as they are, but they don't change the fee: the ledger has no fee term for them yet. typhonjs will price them once the ledger defines how.
 
 ## Utilities
 

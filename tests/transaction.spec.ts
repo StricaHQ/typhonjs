@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { CborTag, decode, decodeAnnotated, encode } from "@stricahq/cbors";
 import { describe, expect, it } from "vitest";
 import {
@@ -73,6 +74,9 @@ const expectValid = (tx: Transaction) => {
     );
   }
 };
+
+// witness set key 5 as cbors decodes it: [tag, index] => [data, [mem, steps]]
+type RedeemerMap = Map<[number, number], [unknown, [number, number]]>;
 
 // the script integrity hash recomputed from the transaction's own witness bytes
 const expectedScriptDataHash = (
@@ -377,9 +381,9 @@ describe("inputs", () => {
     tx.addInput(
       scriptInput(stubHashV2, undefined, { txId: "aa".repeat(32), redeemer: redeemer(2) })
     );
-    const redeemers = decodeTx(tx).witnesses.get(5) as Array<[number, number, unknown, number[]]>;
+    const redeemers = decodeTx(tx).witnesses.get(5) as RedeemerMap;
     // aa.. sorts before bb.., so the input added second is input 0
-    expect(redeemers.map(([tag, index, , [mem]]) => [tag, index, mem])).toEqual([
+    expect([...redeemers].map(([[tag, index], [, [mem]]]) => [tag, index, mem])).toEqual([
       [0, 0, 2],
       [0, 1, 1],
     ]);
@@ -778,9 +782,7 @@ describe("plutus scripts", () => {
       collateralInputs: [scenarios.collateral(3)],
     });
     const { body, witnesses } = decodeTx(tx);
-    expect((witnesses.get(5) as Array<Array<unknown>>).map(([tag, index]) => [tag, index])).toEqual(
-      [[1, 0]]
-    );
+    expect([...(witnesses.get(5) as RedeemerMap).keys()]).toEqual([[1, 0]]);
     expect(witnesses.has(7)).toBe(false);
     expect(toHex(body.get(11))).toBe(expectedScriptDataHash(tx, { v3: true }));
     expectValid(tx);
@@ -827,9 +829,11 @@ describe("redeemers", () => {
     new A.RewardAddress(types.NetworkId.MAINNET, credential);
   // [tag, index, mem] of each redeemer in the witness set
   const pointers = (tx: Transaction) =>
-    (decodeTx(tx).witnesses.get(5) as Array<[number, number, unknown, [number, number]]>).map(
-      ([tag, index, , [mem]]) => [tag, index, mem]
-    );
+    [...(decodeTx(tx).witnesses.get(5) as RedeemerMap)].map(([[tag, index], [, [mem]]]) => [
+      tag,
+      index,
+      mem,
+    ]);
   const withInput = () => {
     const tx = new Transaction({ protocolParams: stub.pParams });
     tx.addInput(scenarios.utxos()[0]);
@@ -1045,6 +1049,68 @@ describe("redeemers", () => {
     expect(tx.calculateFee() - sizeFee).toBe(346201n);
   });
 
+  it("writes a redeemer as a map entry [tag, index] => [data, [mem, steps]]", () => {
+    const tx = new Transaction({ protocolParams: stub.pParams });
+    tx.addInput(scriptInput(stubHashV2, stub.plutusScriptV2S1));
+    tx.addOutput(out(5000000n));
+    const witnesses = decodeAnnotated(fromHex(tx.buildTransaction().payload)).at(1)!;
+    // {[0, 0]: [122([]), [100000, 50000000]]}
+    expect(toHex(witnesses.at(5)!.bytes)).toBe("a182000082d87a80821a000186a01a02faf080");
+  });
+
+  it("matches the redeemers and script data hash cardano-cli builds", () => {
+    const cli = JSON.parse(
+      readFileSync(new URL("./fixtures/cli-redeemers-map.json", import.meta.url), "utf8")
+    );
+    const cliTx = decodeAnnotated(fromHex(cli.cborHex));
+    expect(toHex(getPlutusScriptHash(stub.plutusScriptV2S1))).toBe(cli.v2ScriptHash);
+    expect(toHex(getPlutusScriptHash(stub.plutusScriptV3S1))).toBe(cli.v3ScriptHash);
+
+    const tx = new Transaction({ protocolParams: stub.pParams });
+    for (let i = 1; i <= 25; i += 1) {
+      const txId = i.toString(16).padStart(2, "0").repeat(32);
+      tx.addInput({ ...scenarios.utxos()[1], txId, index: 0 });
+    }
+    // inline datums, so the hash covers no witness datums
+    const v2Input = (txId: string, index: number, redeemer: types.Redeemer) =>
+      scriptInput(cli.v2ScriptHash, stub.plutusScriptV2S1, {
+        txId,
+        index,
+        plutusData: undefined,
+        redeemer,
+      });
+    tx.addInput(
+      v2Input("fe".repeat(32), 0, {
+        plutusData: { constructor: 0, fields: [42n, fromHex("cafe")] },
+        exUnits: { mem: 2000, steps: 1000 },
+      })
+    );
+    tx.addInput(
+      v2Input("ff".repeat(32), 1, { plutusData: [1n, -2n], exUnits: { mem: 4000, steps: 3000 } })
+    );
+    tx.addMint({
+      policyId: cli.v3ScriptHash,
+      assets: [{ assetName: "01", amount: 1n }],
+      plutusScript: stub.plutusScriptV3S1,
+      redeemer: {
+        plutusData: new Map([[7n, fromHex("00")]]),
+        exUnits: { mem: 6000, steps: 5000 },
+      },
+    });
+    tx.addWithdrawal({
+      rewardAccount: new A.RewardAddress(
+        types.NetworkId.TESTNET,
+        scenarios.scriptCred(cli.v3ScriptHash, stub.plutusScriptV3S1)
+      ),
+      amount: 0n,
+      redeemer: { plutusData: 99n, exUnits: { mem: 8000, steps: 7000 } },
+    });
+
+    const witnesses = decodeAnnotated(fromHex(tx.buildTransaction().payload)).at(1)!;
+    expect(toHex(witnesses.at(5)!.bytes)).toBe(toHex(cliTx.at(1)!.at(5)!.bytes));
+    expect(toHex(tx.getScriptIntegrityHash()!)).toBe(toHex(cliTx.at(0)!.at(11)!.toJS()));
+  });
+
   it("rejects a redeemer on anything that runs no Plutus script", () => {
     const tx = withInput();
     const nativeCredential = {
@@ -1088,9 +1154,13 @@ describe("redeemers", () => {
 });
 
 describe("reference script fee", () => {
-  const withReferenceScript = (plutusScript: PlutusScript | undefined, base: types.Rational) => {
+  const withReferenceScript = (
+    plutusScript: PlutusScript | undefined,
+    base: types.Rational,
+    params: Partial<types.ProtocolParams> = {}
+  ) => {
     const tx = new Transaction({
-      protocolParams: { ...stub.pParams, minFeeRefScriptCostPerByte: base },
+      protocolParams: { ...stub.pParams, minFeeRefScriptCostPerByte: base, ...params },
     });
     tx.addInput(scenarios.utxos()[0]);
     tx.addReferenceInput({ txId: "cd".repeat(32), index: 0, plutusScript });
@@ -1117,6 +1187,56 @@ describe("reference script fee", () => {
     expect(withReferenceScript(script, [44, 3]) - withReferenceScript(undefined, [44, 3])).toBe(
       14666n
     );
+  });
+
+  describe("with refScriptCostStride and refScriptCostMultiplier", () => {
+    const refScriptFee = (
+      size: number,
+      base: types.Rational,
+      params: Partial<types.ProtocolParams>
+    ) =>
+      withReferenceScript(scriptOfSize(size), base, params) -
+      withReferenceScript(undefined, base, params);
+
+    it("charges the same when they hold the Conway values", () => {
+      const params = { refScriptCostStride: 25600, refScriptCostMultiplier: 1.2 };
+      expect(refScriptFee(60000, 15, params)).toBe(1034880n);
+    });
+
+    it("grows the price every stride bytes", () => {
+      // 20000 * 15 + 20000 * 18 + 20000 * 21.6
+      expect(refScriptFee(60000, 15, { refScriptCostStride: 20000 })).toBe(1092000n);
+    });
+
+    it("grows the price by the multiplier", () => {
+      // 25600 * 15 + 25600 * 22.5 + 8800 * 33.75
+      expect(refScriptFee(60000, 15, { refScriptCostMultiplier: [3, 2] })).toBe(1257000n);
+      expect(refScriptFee(60000, 15, { refScriptCostMultiplier: "1.5" })).toBe(1257000n);
+    });
+
+    it("uses both, and rounds the total down once", () => {
+      // 10000 * 10 + 10000 * 15 + 5000 * 22.5
+      const params = { refScriptCostStride: 10000, refScriptCostMultiplier: 1.5 };
+      expect(refScriptFee(25000, 10, params)).toBe(362500n);
+      // 400 + 400 * 7/6 + 300 * 49/36 = 400 + 466.67 + 408.33 = 1275, where rounding each
+      // tier down would give 1274
+      const sevenSixths = { refScriptCostStride: 400, refScriptCostMultiplier: "7/6" };
+      expect(refScriptFee(1100, 1, sevenSixths)).toBe(1275n);
+    });
+
+    it("rejects a stride that isn't a positive integer", () => {
+      for (const refScriptCostStride of [0, -1, 1.5]) {
+        expect(() => refScriptFee(1000, 15, { refScriptCostStride })).toThrow(
+          /refScriptCostStride must be a positive integer/
+        );
+      }
+    });
+
+    it("rejects a multiplier of zero", () => {
+      expect(() => refScriptFee(1000, 15, { refScriptCostMultiplier: 0 })).toThrow(
+        "refScriptCostMultiplier must be positive"
+      );
+    });
   });
 });
 

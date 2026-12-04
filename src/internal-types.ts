@@ -30,6 +30,12 @@ export enum TransactionBodyItemType {
   PROPOSAL_PROCEDURES = 20,
   TREASURY_AMOUNT = 21,
   DONATION_AMOUNT = 22,
+  // Dijkstra era; key 14 holds guards there, of which required signers are the key hashes
+  SUB_TRANSACTIONS = 23,
+  REQUIRED_TOP_LEVEL_GUARDS = 24,
+  DIRECT_DEPOSITS = 25,
+  ACCOUNT_BALANCE_INTERVALS = 26,
+  STARTING_ACCOUNT_BALANCE_INTERVALS = 27,
 }
 
 export enum OutputItemType {
@@ -164,15 +170,17 @@ export type EncodedPlutusData =
   | CborTag
   | EncodedCbor;
 
-export type EncodedRedeemer = [number, number, EncodedPlutusData, EncodedExUnits];
+// a map from [tag, index] to [data, ex_units]: the list form is rejected from protocol version 12
+export type EncodedRedeemers = Map<[number, number], [EncodedPlutusData, EncodedExUnits]>;
 
 export type EncodedWitnesses = Map<WitnessType.V_KEY_WITNESS, Array<EncodedVKeyWitness>> &
   Map<WitnessType.NATIVE_SCRIPT, Array<EncodedNativeScript>> &
   Map<WitnessType.PLUTUS_SCRIPT_V1, Array<EncodedPlutusScript>> &
   Map<WitnessType.PLUTUS_SCRIPT_V2, Array<EncodedPlutusScript>> &
   Map<WitnessType.PLUTUS_SCRIPT_V3, Array<EncodedPlutusScript>> &
+  Map<WitnessType.PLUTUS_SCRIPT_V4, Array<EncodedPlutusScript>> &
   Map<WitnessType.PLUTUS_DATA, Array<EncodedPlutusData>> &
-  Map<WitnessType.REDEEMER, Array<EncodedRedeemer>>;
+  Map<WitnessType.REDEEMER, EncodedRedeemers>;
 
 // NativeScript types
 type NativeScriptPubKeyHash = [0, Uint8Array];
@@ -181,6 +189,7 @@ type NativeScriptAny = [2, Array<EncodedNativeScript>];
 type NativeScriptNOfK = [3, number, Array<EncodedNativeScript>];
 type NativeScriptInvalidBefore = [4, number];
 type NativeScriptInvalidAfter = [5, number];
+type NativeScriptGuard = [6, EncodedCredential];
 
 export type EncodedNativeScript =
   | NativeScriptPubKeyHash
@@ -188,10 +197,16 @@ export type EncodedNativeScript =
   | NativeScriptAny
   | NativeScriptNOfK
   | NativeScriptInvalidBefore
-  | NativeScriptInvalidAfter;
+  | NativeScriptInvalidAfter
+  | NativeScriptGuard;
 // NativeScript types end
 
 export type EncodedConstitution = [EncodedAnchor, Uint8Array | null];
+
+// key 14 in Dijkstra: plain key hashes, or credentials once a guard is a script
+export type EncodedGuards = Array<Uint8Array> | Array<EncodedCredential>;
+// an exact balance, or [inclusive lower, exclusive upper] with nil for an open end
+export type EncodedAccountBalanceInterval = bigint | [bigint | null, bigint | null];
 
 // Voting Procedure encoding types
 export type EncodedGovActionId = [Uint8Array, number];

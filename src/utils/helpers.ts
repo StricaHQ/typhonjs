@@ -135,3 +135,16 @@ export const getPubKeyHashListFromNativeScript = (nativeScript: NativeScript): A
   }
   return [];
 };
+
+export const hasGuardNativeScript = (nativeScript: NativeScript): boolean => {
+  if ("guard" in nativeScript) return true;
+  const scripts =
+    "all" in nativeScript
+      ? nativeScript.all
+      : "any" in nativeScript
+        ? nativeScript.any
+        : "n" in nativeScript
+          ? nativeScript.k
+          : [];
+  return scripts.some(hasGuardNativeScript);
+};
