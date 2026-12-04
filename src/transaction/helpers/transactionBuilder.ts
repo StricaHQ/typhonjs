@@ -57,10 +57,10 @@ export function transactionBuilder({
   };
 
   // A failing script can only take ADA, so the tokens of the collateral have to go back in the
-  // collateral return, with enough ADA left for that output. Only a transaction that runs
-  // Plutus scripts puts up collateral.
+  // collateral return, with enough ADA left for that output. Only a transaction whose batch
+  // runs Plutus scripts puts up collateral.
   const coversFee = (fee: bigint): boolean => {
-    if (!transaction.isPlutusTransaction()) {
+    if (!transaction.needsCollateral()) {
       return true;
     }
     if (transaction.getCollaterals().length === 0) {
@@ -75,7 +75,7 @@ export function transactionBuilder({
   // with all of the collateral, which the final amounts never exceed. The return is left out
   // when the collateral holds no tokens and what the script wouldn't take is below minimum ADA.
   const collateralFee = (extraOutputs?: Array<Output>): bigint => {
-    if (!transaction.isPlutusTransaction() || transaction.getCollaterals().length === 0) {
+    if (!transaction.needsCollateral() || transaction.getCollaterals().length === 0) {
       return transaction.calculateFee(extraOutputs);
     }
     const { ada, tokens } = collateralValue();
@@ -110,7 +110,7 @@ export function transactionBuilder({
 
   // the collateral return and total collateral for the final fee
   const settleCollateral = (fee: bigint) => {
-    if (!transaction.isPlutusTransaction()) {
+    if (!transaction.needsCollateral()) {
       return;
     }
     if (!coversFee(fee)) {
@@ -134,7 +134,7 @@ export function transactionBuilder({
   const utxoInputs = inputs
     .filter((input) => {
       const key = txInKey(input.txId, input.index);
-      if (seen.has(key) || transaction.hasInput(input)) return false;
+      if (seen.has(key) || transaction.spendsInput(input)) return false;
       seen.add(key);
       return true;
     })

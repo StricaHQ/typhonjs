@@ -1,0 +1,18 @@
+{
+  "source": "cardano-cli 11.7.0.0 (cardano-node 11.2.1 image): dijkstra transaction policyid, and offline dijkstra transaction build-raw spending ab..#0, paying 5 ada and the minted token to addr_test1vz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerspjrlsz, fee 200000.",
+  "policyIds": {
+    "keyGuard": "99db7928f271097904c8834d8f4e32522c2e09ef4d8744d4c4f0f57f",
+    "scriptGuard": "ca865b5623e398662d8e815d4f949ae1616570e50d85bf1b6bc47029",
+    "nested": "7e1f9d7d2c497ec86b8ea0f772707d3a4833d04ac2b7b3be6b586594",
+    "sigGuard": "90a27eea58ac9216f5e9c7e6b6bc1755d8d38f5effea408c3d132166"
+  },
+  "sigScriptHash": "d434987f96cf542ac7a0983b4264752110dadbada19a94ae8c7a1f89",
+  "mintKeyGuard": {
+    "args": "--mint 1 <keyGuard>.01 --mint-script-file keyGuard --required-signer-hash <key>",
+    "cborHex": "83a500d9010281825820abababababababababababababababababababababababababababababababab00018182581d609493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e821a004c4b40a1581c99db7928f271097904c8834d8f4e32522c2e09ef4d8744d4c4f0f57fa1410101021a00030d400ed90102818200581c7e2616e8eeb099a5efe287e3f5f5234d76499d7455d063a5656320ec09a1581c99db7928f271097904c8834d8f4e32522c2e09ef4d8744d4c4f0f57fa1410101a101d901028182068200581c7e2616e8eeb099a5efe287e3f5f5234d76499d7455d063a5656320ecf6"
+  },
+  "mintScriptGuard": {
+    "args": "--mint 1 <sigGuard>.01 --mint-script-file sigGuard --guard-script-file sig",
+    "cborHex": "83a500d9010281825820abababababababababababababababababababababababababababababababab00018182581d609493315cd92eb5d8c4304e67b7e16ae36d61d34502694657811a2c8e821a004c4b40a1581c90a27eea58ac9216f5e9c7e6b6bc1755d8d38f5effea408c3d132166a1410101021a00030d400ed90102818201581cd434987f96cf542ac7a0983b4264752110dadbada19a94ae8c7a1f8909a1581c90a27eea58ac9216f5e9c7e6b6bc1755d8d38f5effea408c3d132166a1410101a101d901028282068201581cd434987f96cf542ac7a0983b4264752110dadbada19a94ae8c7a1f898200581c7e2616e8eeb099a5efe287e3f5f5234d76499d7455d063a5656320ecf6"
+  }
+}

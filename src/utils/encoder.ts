@@ -53,7 +53,9 @@ import type {
   Rational,
   Redeemer,
   TaggedRedeemer,
+  AccountBalanceInterval,
 } from "../types";
+import type RewardAddress from "../address/RewardAddress";
 import { getUniqueTokens, sanitizeMetadata, sortTokens } from "./helpers";
 import { hash28, hash32 } from "./crypto";
 import { compareCanonicalBytes, concatBytes, fromHex, toHex } from "./bytes";
@@ -67,7 +69,7 @@ import type {
   EncodedInput,
   EncodedOutput,
   EncodedPlutusScript,
-  EncodedRedeemer,
+  EncodedRedeemers,
   EncodedCredential,
   EncodedStakeDelegationCertificate,
   EncodedStakeDeRegistrationCertificate,
@@ -99,6 +101,8 @@ import type {
   EncodedGovAction,
   EncodedProtocolParamUpdate,
   EncodedConstitution,
+  EncodedGuards,
+  EncodedAccountBalanceInterval,
 } from "../internal-types";
 
 // language number of a Plutus script in a reference script and in its script hash
@@ -106,12 +110,14 @@ const PLUTUS_LANGUAGE: Record<PlutusScriptType, number> = {
   [PlutusScriptType.PlutusScriptV1]: 1,
   [PlutusScriptType.PlutusScriptV2]: 2,
   [PlutusScriptType.PlutusScriptV3]: 3,
+  [PlutusScriptType.PlutusScriptV4]: 4,
 };
 
 const PLUTUS_WITNESS: Record<PlutusScriptType, WitnessType> = {
   [PlutusScriptType.PlutusScriptV1]: WitnessType.PLUTUS_SCRIPT_V1,
   [PlutusScriptType.PlutusScriptV2]: WitnessType.PLUTUS_SCRIPT_V2,
   [PlutusScriptType.PlutusScriptV3]: WitnessType.PLUTUS_SCRIPT_V3,
+  [PlutusScriptType.PlutusScriptV4]: WitnessType.PLUTUS_SCRIPT_V4,
 };
 
 const plutusLanguage = (type: PlutusScriptType): number => {
@@ -590,6 +596,7 @@ export const collectRedeemers = ({
   withdrawals,
   votingProcedures,
   proposalProcedures,
+  guards = [],
 }: {
   inputs: Array<Input>;
   mints: Array<Mint>;
@@ -597,6 +604,7 @@ export const collectRedeemers = ({
   withdrawals: Array<Withdrawal>;
   votingProcedures: Array<VotingProcedure>;
   proposalProcedures: Array<ProposalProcedure>;
+  guards?: Array<{ credential: Credential; redeemer?: Redeemer }>;
 }): Array<TaggedRedeemer> => {
   const redeemers: Array<TaggedRedeemer> = [];
   const add = (tag: RedeemerTag, index: number, redeemer: Redeemer | undefined) => {
@@ -661,6 +669,11 @@ export const collectRedeemers = ({
   for (const [index, { redeemer }] of proposalProcedures.entries()) {
     add(RedeemerTag.PROPOSING, index, redeemer);
   }
+
+  // a guard is pointed at by its position in key 14 as written, key hashes included
+  for (const [index, { redeemer }] of guards.entries()) {
+    add(RedeemerTag.GUARD, index, redeemer);
+  }
   return redeemers;
 };
 
@@ -683,12 +696,13 @@ export const encodeWitnesses = (
     encodedPlutusDataMap.set(toHex(edHash), encodedPlutusData);
   }
 
-  const encodedRedeemers: Array<EncodedRedeemer> = redeemers.map(({ tag, index, redeemer }) => [
-    tag,
-    index,
-    encodePlutusData(redeemer.plutusData),
-    [redeemer.exUnits.mem, redeemer.exUnits.steps],
-  ]);
+  // in the ledger's key order, by tag then index, which is the order the redeemers come in
+  const encodedRedeemers: EncodedRedeemers = new Map(
+    redeemers.map(({ tag, index, redeemer }) => [
+      [tag, index],
+      [encodePlutusData(redeemer.plutusData), [redeemer.exUnits.mem, redeemer.exUnits.steps]],
+    ])
+  );
 
   // one witness per script, whichever cborHex form it was given in
   const encodedPlutusScripts: Map<WitnessType, Map<string, EncodedPlutusScript>> = new Map();
@@ -714,6 +728,10 @@ export const encodeWitnesses = (
   if (plutusScriptsV3) {
     encodedWitnesses.set(WitnessType.PLUTUS_SCRIPT_V3, [...plutusScriptsV3.values()]);
   }
+  const plutusScriptsV4 = encodedPlutusScripts.get(WitnessType.PLUTUS_SCRIPT_V4);
+  if (plutusScriptsV4) {
+    encodedWitnesses.set(WitnessType.PLUTUS_SCRIPT_V4, [...plutusScriptsV4.values()]);
+  }
 
   const encodedNativeScriptMap: Map<string, EncodedNativeScript> = new Map();
   for (const ns of nativeScripts) {
@@ -731,7 +749,7 @@ export const encodeWitnesses = (
     encodedWitnesses.set(WitnessType.PLUTUS_DATA, encodedPlutusDataList);
   }
 
-  if (encodedRedeemers.length) {
+  if (encodedRedeemers.size) {
     encodedWitnesses.set(WitnessType.REDEEMER, encodedRedeemers);
   }
 
@@ -869,13 +887,14 @@ export const encodePlutusData = (plutusData: PlutusData): EncodedPlutusData => {
 /**
  * The language views of the script integrity hash, keyed in the ledger's order: by the length
  * of the encoded key, then bytewise. PlutusV1's key is a byte string, so it comes after
- * PlutusV2's and PlutusV3's integer keys.
+ * the integer keys of PlutusV2, PlutusV3 and PlutusV4.
  */
 export const encodeLanguageViews = (
   languageView: LanguageView | undefined,
   plutusV1: boolean,
   plutusV2: boolean,
-  plutusV3: boolean
+  plutusV3: boolean,
+  plutusV4 = false
 ): Uint8Array => {
   const encodedLanguageView = new Map();
 
@@ -891,6 +910,12 @@ export const encodeLanguageViews = (
       throw new Error("Language view for PlutusV3 is required");
     }
     encodedLanguageView.set(2, languageView.PlutusScriptV3);
+  }
+  if (plutusV4) {
+    if (!languageView || !languageView.PlutusScriptV4) {
+      throw new Error("Language view for PlutusV4 is required");
+    }
+    encodedLanguageView.set(3, languageView.PlutusScriptV4);
   }
   if (plutusV1) {
     if (!languageView || !languageView.PlutusScriptV1) {
@@ -909,26 +934,34 @@ export const encodeLanguageViews = (
 
 /**
  * The script integrity hash, required once a transaction carries redeemers, datums or
- * Plutus scripts. With datums but no redeemers, Conway hashes the redeemers as an empty map.
+ * Plutus scripts. It hashes the redeemers in the map form the witness set carries them in, and
+ * as an empty map when there are datums but no redeemers.
  */
 export const generateScriptDataHash = (
   languageView: LanguageView | undefined,
   witnesses: EncodedWitnesses,
   isPlutusV1: boolean,
   isPlutusV2: boolean,
-  isPlutusV3: boolean
+  isPlutusV3: boolean,
+  isPlutusV4 = false
 ): Uint8Array | undefined => {
   const encodedPlutusDataList = witnesses.get(WitnessType.PLUTUS_DATA);
   const encodedRedeemers = witnesses.get(WitnessType.REDEEMER);
   const hasDatums = encodedPlutusDataList !== undefined && encodedPlutusDataList.length > 0;
-  const hasRedeemers = encodedRedeemers !== undefined && encodedRedeemers.length > 0;
-  if (!hasDatums && !hasRedeemers && !isPlutusV1 && !isPlutusV2 && !isPlutusV3) {
+  const hasRedeemers = encodedRedeemers !== undefined && encodedRedeemers.size > 0;
+  if (!hasDatums && !hasRedeemers && !isPlutusV1 && !isPlutusV2 && !isPlutusV3 && !isPlutusV4) {
     return undefined;
   }
 
   const redeemerCbor = hasRedeemers ? encode(encodedRedeemers) : encode(new Map());
   const plutusDataCbor = hasDatums ? encode(encodedPlutusDataList) : new Uint8Array(0);
-  const langViewCbor = encodeLanguageViews(languageView, isPlutusV1, isPlutusV2, isPlutusV3);
+  const langViewCbor = encodeLanguageViews(
+    languageView,
+    isPlutusV1,
+    isPlutusV2,
+    isPlutusV3,
+    isPlutusV4
+  );
 
   return hash32(concatBytes(redeemerCbor, plutusDataCbor, langViewCbor));
 };
@@ -957,6 +990,15 @@ export const encodeNativeScript = (nativeScript: NativeScript): EncodedNativeScr
   }
   if ("invalidAfter" in nativeScript) {
     return [5, nativeScript.invalidAfter];
+  }
+  if ("guard" in nativeScript && isObject(nativeScript.guard)) {
+    const { guard } = nativeScript;
+    if ("keyHash" in guard) {
+      return [6, [HashType.ADDRESS, fromHex(guard.keyHash)]];
+    }
+    if ("scriptHash" in guard) {
+      return [6, [HashType.SCRIPT, fromHex(guard.scriptHash)]];
+    }
   }
   throw new Error("Invalid native script");
 };
@@ -1010,7 +1052,7 @@ const encodeRational = (value: Rational, name: string): CborTag => {
   return new CborTag([numerator, denominator], 30);
 };
 
-// encode protocol param change update data following the Conway CDDL specification
+// encode protocol param change update data following the Conway and Dijkstra CDDL specifications
 export const encodeProtocolParamUpdate = (ppu: ProtocolParamUpdate) => {
   const encodedParamUpdate: EncodedProtocolParamUpdate = new Map();
   const set = (key: number, value: unknown) => {
@@ -1045,6 +1087,9 @@ export const encodeProtocolParamUpdate = (ppu: ProtocolParamUpdate) => {
     }
     if (ppu.costMdls.plutusV3) {
       encodedCostMdls.set(2, ppu.costMdls.plutusV3);
+    }
+    if (ppu.costMdls.plutusV4) {
+      encodedCostMdls.set(3, ppu.costMdls.plutusV4);
     }
     set(18, encodedCostMdls);
   }
@@ -1095,6 +1140,35 @@ export const encodeProtocolParamUpdate = (ppu: ProtocolParamUpdate) => {
   set(31, ppu.dRepDeposit);
   set(32, ppu.dRepInactivity);
   set(33, rational(ppu.refScriptCostByte, "refScriptCostByte"));
+  // Dijkstra
+  set(34, ppu.maxRefScriptSizePerBlock);
+  set(35, ppu.maxRefScriptSizePerTx);
+  set(36, ppu.refScriptCostStride);
+  set(37, rational(ppu.refScriptCostMultiplier, "refScriptCostMultiplier"));
+  set(
+    38,
+    ppu.maxPledgeLeverage === null ? null : rational(ppu.maxPledgeLeverage, "maxPledgeLeverage")
+  );
+  set(39, rational(ppu.minPoolMargin, "minPoolMargin"));
+  set(40, ppu.leiosAnnouncementPeriodLength);
+  set(41, ppu.leiosVotePeriodLength);
+  set(42, ppu.leiosDiffusionPeriodLength);
+  set(43, ppu.leiosCommitteeSize);
+  set(44, rational(ppu.leiosQuorumStakeThreshold, "leiosQuorumStakeThreshold"));
+  set(45, ppu.maxEndorserBlockReferencesSize);
+  set(46, ppu.maxEndorserBlockTxsSize);
+  if (ppu.maxEndorserBlockExecutionUnits) {
+    set(47, [ppu.maxEndorserBlockExecutionUnits.mem, ppu.maxEndorserBlockExecutionUnits.steps]);
+  }
+  set(48, ppu.maxRefScriptSizePerEndorserBlock);
+  set(49, ppu.perasMinCandidateBlockAge);
+  set(50, rational(ppu.perasHealingFactor, "perasHealingFactor"));
+  set(51, ppu.perasCertBoost);
+  set(52, ppu.perasTargetCommitteeSize);
+  set(53, ppu.perasBootstrapRound);
+  set(54, rational(ppu.perasQuorumThresholdSafetyMargin, "perasQuorumThresholdSafetyMargin"));
+  set(55, ppu.refInputsCostPerMultiAssetByte);
+  set(56, ppu.refInputsCostPerDatumByte);
 
   return encodedParamUpdate;
 };
@@ -1184,3 +1258,105 @@ export const encodeProposalProcedures = (
   }
   return encodedProposalProcedures;
 };
+
+// the protocol parameter update keys that only Dijkstra knows, 34 to 56. Conway's cost_models
+// takes languages 3 to 255, so a Conway proposal can set the Plutus V4 cost model.
+export const dijkstraParamUpdateFields = (ppu: ProtocolParamUpdate): Array<string> => {
+  const keys = encodeProtocolParamUpdate(ppu).keys();
+  return [...keys].filter((key) => key >= 34).map((key) => `key ${key}`);
+};
+
+/**
+ * Body key 14 in Dijkstra: plain key hashes while every guard is a key hash, otherwise every
+ * guard as a credential. Either way in the order given, which guard redeemers point into.
+ */
+export const encodeGuards = (guards: Array<Credential>): EncodedGuards =>
+  guards.some(({ type }) => type === HashType.SCRIPT)
+    ? guards.map((guard) => encodeCredential(guard))
+    : guards.map(({ hash }) => hash);
+
+// a map keyed by reward account, in the ledger's order of accounts (by network, then a script
+// credential before a key credential, each by hash); an account may appear once
+const encodeByRewardAccount = <V, E>(
+  entries: Array<{ rewardAccount: RewardAddress; value: V }>,
+  encodeValue: (value: V) => E,
+  what: string
+): Map<Uint8Array, E> => {
+  const seen = new Set<string>();
+  for (const { rewardAccount } of entries) {
+    if (seen.has(rewardAccount.getHex())) {
+      throw new Error(`Duplicate ${what} for reward account ${rewardAccount.getBech32()}`);
+    }
+    seen.add(rewardAccount.getHex());
+  }
+  const sorted = [...entries].sort(
+    (a, b) =>
+      a.rewardAccount.getNetworkId() - b.rewardAccount.getNetworkId() ||
+      compareCredentials(a.rewardAccount.stakeCredential, b.rewardAccount.stakeCredential)
+  );
+  return new Map(
+    sorted.map(({ rewardAccount, value }) => [rewardAccount.getBytes(), encodeValue(value)])
+  );
+};
+
+export const encodeDirectDeposits = (
+  directDeposits: Array<{ rewardAccount: RewardAddress; amount: bigint }>
+): Map<Uint8Array, bigint> =>
+  encodeByRewardAccount(
+    directDeposits.map(({ rewardAccount, amount }) => ({ rewardAccount, value: amount })),
+    (amount) => amount,
+    "direct deposit"
+  );
+
+/**
+ * An account balance interval: the exact value as a coin, or `[lower, upper]` with nil for an
+ * open end. Throws for an interval without a bound or with nothing in it.
+ */
+export const encodeAccountBalanceInterval = (
+  interval: AccountBalanceInterval
+): EncodedAccountBalanceInterval => {
+  if ("exactValue" in interval && interval.exactValue !== undefined) {
+    if (interval.exactValue < 0n) {
+      throw new Error("An account balance can't be negative");
+    }
+    return interval.exactValue;
+  }
+  const { lowerBound, upperBound } = interval as { lowerBound?: bigint; upperBound?: bigint };
+  if (lowerBound === undefined && upperBound === undefined) {
+    throw new Error("An account balance interval needs a lower bound, an upper bound or both");
+  }
+  if ((lowerBound ?? 0n) < 0n || (upperBound ?? 1n) < 0n) {
+    throw new Error("An account balance can't be negative");
+  }
+  // the upper bound is exclusive, and no balance is below zero
+  if (upperBound === 0n) {
+    throw new Error("An account balance interval with upper bound 0 holds no balance");
+  }
+  if (lowerBound !== undefined && upperBound !== undefined && lowerBound >= upperBound) {
+    throw new Error(`An account balance interval [${lowerBound}, ${upperBound}) holds no balance`);
+  }
+  return [lowerBound ?? null, upperBound ?? null];
+};
+
+export const encodeAccountBalanceIntervals = (
+  intervals: Array<{ rewardAccount: RewardAddress; interval: AccountBalanceInterval }>
+): Map<Uint8Array, EncodedAccountBalanceInterval> =>
+  encodeByRewardAccount(
+    intervals.map(({ rewardAccount, interval }) => ({ rewardAccount, value: interval })),
+    encodeAccountBalanceInterval,
+    "account balance interval"
+  );
+
+// key 24: the guards the top-level transaction must have, each with its datum or nil, in the
+// ledger's order of credentials
+export const encodeRequiredTopLevelGuards = (
+  guards: Array<{ credential: Credential; datum?: PlutusData }>
+): Map<EncodedCredential, EncodedPlutusData | null> =>
+  new Map(
+    [...guards]
+      .sort((a, b) => compareCredentials(a.credential, b.credential))
+      .map(({ credential, datum }): [EncodedCredential, EncodedPlutusData | null] => [
+        encodeCredential(credential),
+        datum === undefined ? null : encodePlutusData(datum),
+      ])
+  );
